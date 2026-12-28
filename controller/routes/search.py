@@ -3,6 +3,7 @@ import logging
 from typing import List, Optional
 from urllib.parse import parse_qs, urlencode, urlparse
 
+import httpx
 from fastapi import APIRouter, HTTPException
 from core.pw import Page, ElementHandle
 
@@ -40,7 +41,17 @@ GOOGLE = "https://www.google.com"
 # Google's result anchors carry no target: /goto?url=<opaque token> (2026) or
 # /url?q=<target> (older markup). A /goto token answers 302 with the target in
 # Location, so one request without following the redirect gives the link.
-GOTO_TIMEOUT_MS = 10_000
+GOTO_TIMEOUT_S = 10.0
+_goto: Optional[httpx.AsyncClient] = None
+
+
+def _goto_client() -> httpx.AsyncClient:
+    global _goto
+    if _goto is None:
+        _goto = httpx.AsyncClient(follow_redirects=False, timeout=GOTO_TIMEOUT_S)
+    return _goto
+
+
 # tbs=qdr:<unit>: results Google indexed within the last hour/day/week/month/year.
 PERIODS = {"hour": "h", "day": "d", "week": "w", "month": "m", "year": "y"}
 
@@ -57,12 +68,17 @@ def _google_search_url(request: SearchRequest, **extra: str) -> str:
     return f"{GOOGLE}/search?{urlencode(params)}"
 
 
-async def _resolve_link(page: Page, href: Optional[str]) -> Optional[str]:
+async def _resolve_link(href: Optional[str]) -> Optional[str]:
     """The external URL a result anchor points at, or None.
 
     Absolute http(s) links are returned as they are. Google's own redirects are
     unwrapped: /url?q= (or url=) from its query, /goto by reading the 302's
-    Location. Anything else (#, /search, other relative paths) is None.
+    Location. Anything else (#, /search, other relative paths) is None, and so
+    is a /goto that leads back to Google (its /sorry page when rate-limited).
+
+    /goto is read with plain HTTP, not the page's own request context: the
+    token is not bound to the browser's cookies or IP, and a browser's
+    persistent context answered no Location for it.
     """
     if _is_valid_result_link(href):
         return href
@@ -79,15 +95,17 @@ async def _resolve_link(page: Page, href: Optional[str]) -> Optional[str]:
     if parsed.path != "/goto":
         return None
     try:
-        resp = await page.request.get(
-            GOOGLE + href, max_redirects=0, timeout=GOTO_TIMEOUT_MS,
-        )
-        location = resp.headers.get("location")
-        await resp.dispose()
+        resp = await _goto_client().get(GOOGLE + href)
     except Exception as e:
         logger.warning(f"Could not resolve Google link {href[:80]}: {e}")
         return None
-    return location if _is_valid_result_link(location) else None
+    location = resp.headers.get("location")
+    if not _is_valid_result_link(location):
+        return None
+    host = urlparse(location).hostname or ""
+    if host == "google.com" or host.endswith(".google.com"):
+        return None
+    return location
 
 
 # ==================== Search Helpers ====================
@@ -198,7 +216,7 @@ async def _extract_ai_review(page: Page) -> Optional[AiReview]:
 
         raw_links = []
         for a in await review_div.query_selector_all('a'):
-            href = await _resolve_link(page, await a.get_attribute('href'))
+            href = await _resolve_link(await a.get_attribute('href'))
             if href:
                 raw_links.append(href)
 
@@ -237,7 +255,7 @@ async def _parse_search_results(
                 continue
 
             # None for #, /search and other non-result links
-            href = await _resolve_link(page, await link_element.get_attribute('href'))
+            href = await _resolve_link(await link_element.get_attribute('href'))
             if not href:
                 continue
 
@@ -303,7 +321,7 @@ async def _parse_news_results(
             if not link_element:
                 continue
 
-            href = await _resolve_link(page, await link_element.get_attribute('href'))
+            href = await _resolve_link(await link_element.get_attribute('href'))
             if not href:
                 continue
 
@@ -403,7 +421,7 @@ async def _parse_video_results(
             if not link_element:
                 continue
             
-            link = await _resolve_link(page, await link_element.get_attribute('href'))
+            link = await _resolve_link(await link_element.get_attribute('href'))
             if not link:
                 continue
 

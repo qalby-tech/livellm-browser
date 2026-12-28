@@ -43,6 +43,9 @@ class SearchRequest(BaseModel):
     count: int = Field(default=5, description="Maximum number of search results")
     idle: float = Field(default=3.0, description="Idle time in seconds after page loads before parsing results")
     max_pages: int = Field(default=10, ge=1, description="Maximum number of Google result pages to paginate through")
+    language: Optional[str] = Field(default=None, description="Interface language (Google hl), e.g. 'ru'; default: Google's choice for the browser's IP")
+    country: Optional[str] = Field(default=None, description="Country of results (Google gl), e.g. 'ru'")
+    period: Optional[Literal["hour", "day", "week", "month", "year"]] = Field(default=None, description="Only results from the last hour/day/week/month/year")
 
 
 class SearchHintsRequest(BaseModel):

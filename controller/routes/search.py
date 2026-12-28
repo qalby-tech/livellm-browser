@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from typing import List, Optional
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
 from fastapi import APIRouter, HTTPException
 from core.pw import Page, ElementHandle
@@ -34,6 +34,60 @@ def _is_valid_result_link(href: Optional[str]) -> bool:
         return False
     parsed = urlparse(href)
     return parsed.scheme in ("http", "https")
+
+
+GOOGLE = "https://www.google.com"
+# Google's result anchors carry no target: /goto?url=<opaque token> (2026) or
+# /url?q=<target> (older markup). A /goto token answers 302 with the target in
+# Location, so one request without following the redirect gives the link.
+GOTO_TIMEOUT_MS = 10_000
+# tbs=qdr:<unit>: results Google indexed within the last hour/day/week/month/year.
+PERIODS = {"hour": "h", "day": "d", "week": "w", "month": "m", "year": "y"}
+
+
+def _google_search_url(request: SearchRequest, **extra: str) -> str:
+    """The results URL for ``request``; the query is URL-encoded, so '&', '#' and '+' reach Google intact."""
+    params = {"q": request.query, "num": request.count, **extra}
+    if request.language:
+        params["hl"] = request.language
+    if request.country:
+        params["gl"] = request.country
+    if request.period:
+        params["tbs"] = f"qdr:{PERIODS[request.period]}"
+    return f"{GOOGLE}/search?{urlencode(params)}"
+
+
+async def _resolve_link(page: Page, href: Optional[str]) -> Optional[str]:
+    """The external URL a result anchor points at, or None.
+
+    Absolute http(s) links are returned as they are. Google's own redirects are
+    unwrapped: /url?q= (or url=) from its query, /goto by reading the 302's
+    Location. Anything else (#, /search, other relative paths) is None.
+    """
+    if _is_valid_result_link(href):
+        return href
+    if not href:
+        return None
+    parsed = urlparse(href)
+    if parsed.path == "/url":
+        query = parse_qs(parsed.query)
+        for key in ("q", "url"):
+            target = (query.get(key) or [None])[0]
+            if _is_valid_result_link(target):
+                return target
+        return None
+    if parsed.path != "/goto":
+        return None
+    try:
+        resp = await page.request.get(
+            GOOGLE + href, max_redirects=0, timeout=GOTO_TIMEOUT_MS,
+        )
+        location = resp.headers.get("location")
+        await resp.dispose()
+    except Exception as e:
+        logger.warning(f"Could not resolve Google link {href[:80]}: {e}")
+        return None
+    return location if _is_valid_result_link(location) else None
 
 
 # ==================== Search Helpers ====================
@@ -144,8 +198,8 @@ async def _extract_ai_review(page: Page) -> Optional[AiReview]:
 
         raw_links = []
         for a in await review_div.query_selector_all('a'):
-            href = await a.get_attribute('href')
-            if _is_valid_result_link(href):
+            href = await _resolve_link(page, await a.get_attribute('href'))
+            if href:
                 raw_links.append(href)
 
         # Deduplicate links
@@ -182,17 +236,18 @@ async def _parse_search_results(
             if not link_element:
                 continue
 
-            href = await link_element.get_attribute('href')
-
-            # Skip invalid links (#, /search, relative paths, etc.)
-            if not _is_valid_result_link(href):
+            # None for #, /search and other non-result links
+            href = await _resolve_link(page, await link_element.get_attribute('href'))
+            if not href:
                 continue
 
             if href in seen_links:
                 continue
             seen_links.add(href)
 
-            title = await link_element.inner_text()
+            # The anchor also holds the site name and breadcrumb; the title is its h3.
+            heading = await link_element.query_selector('h3')
+            title = await (heading or link_element).inner_text()
 
             snippet_texts = []
             for span in span_elements:
@@ -248,8 +303,8 @@ async def _parse_news_results(
             if not link_element:
                 continue
 
-            href = await link_element.get_attribute('href')
-            if not _is_valid_result_link(href):
+            href = await _resolve_link(page, await link_element.get_attribute('href'))
+            if not href:
                 continue
 
             if href in seen_links:
@@ -348,8 +403,8 @@ async def _parse_video_results(
             if not link_element:
                 continue
             
-            link = await link_element.get_attribute('href')
-            if not link or not _is_valid_result_link(link):
+            link = await _resolve_link(page, await link_element.get_attribute('href'))
+            if not link:
                 continue
 
             if link in seen_links:
@@ -401,7 +456,7 @@ async def search(request: SearchRequest, page: PageDep) -> SearchResponse:
     """
     try:
         await page.goto(
-            f"https://www.google.com/search?q={request.query}&num={request.count}",
+            _google_search_url(request),
             wait_until="commit",
         )
         await asyncio.sleep(request.idle)
@@ -444,7 +499,7 @@ async def search_news(request: SearchRequest, page: PageDep) -> NewsResponse:
     """
     try:
         await page.goto(
-            f"https://www.google.com/search?q={request.query}&num={request.count}&tbm=nws",
+            _google_search_url(request, tbm="nws"),
             wait_until="commit",
         )
         await asyncio.sleep(request.idle)
@@ -486,7 +541,7 @@ async def search_images(request: SearchRequest, page: PageDep) -> ImagesResponse
     try:
         scroll_y = 1000
         await page.goto(
-            f"https://www.google.com/search?q={request.query}&num={request.count}&udm=2",
+            _google_search_url(request, udm="2"),
             wait_until="commit",
         )
         await asyncio.sleep(request.idle)
@@ -582,7 +637,7 @@ async def search_videos(request: SearchRequest, page: PageDep) -> VideosResponse
     try:
         scroll_y = 1000
         await page.goto(
-            f"https://www.google.com/search?q={request.query}&num={request.count}&udm=7",
+            _google_search_url(request, udm="7"),
             wait_until="commit",
         )
         await asyncio.sleep(request.idle)

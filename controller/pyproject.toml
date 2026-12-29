@@ -1,6 +1,6 @@
 [project]
 name = "livellm-controller"
-version = "2.6.2"
+version = "2.6.3"
 description = "The Browser API: one address over many browsers, Chrome (over CDP) and Camoufox (over its Playwright server) alike"
 readme = "README.md"
 requires-python = "==3.12.*"

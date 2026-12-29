@@ -1,4 +1,4 @@
-"""Google result links: /goto and /url redirects unwrap to the target; search URLs are encoded."""
+"""Google result links: /goto stays a Google link unless the browser is asked to open it; search URLs are encoded."""
 import asyncio
 from urllib.parse import parse_qs, urlparse
 from unittest.mock import AsyncMock, MagicMock
@@ -10,56 +10,69 @@ from routes import search as S
 
 
 @pytest.fixture
-def goto(monkeypatch):
-    """Stub the /goto HTTP client; call it with the Location to answer (or an error to raise)."""
-    def make(location=None, error=None):
-        resp = MagicMock()
-        resp.headers = {"location": location} if location else {}
-        client = MagicMock()
-        client.get = AsyncMock(return_value=resp, side_effect=error)
-        monkeypatch.setattr(S, "_goto_client", lambda: client)
-        return client
+def browser(monkeypatch):
+    """Stub the browser tab that opens a /goto; call it with the target it finds (None: Google did not let go)."""
+    def make(target=None):
+        tab = AsyncMock(return_value=target)
+        monkeypatch.setattr(S, "_goto_in_browser", tab)
+        return tab
     return make
 
 
-def _resolve(href):
-    return asyncio.run(S._resolve_link(href))
+def _resolve(href, resolve=False, page=None):
+    return asyncio.run(S._resolve_link(href, page or MagicMock(), resolve))
 
 
-def test_absolute_link_returned_without_a_request(goto):
-    client = goto()
-    assert _resolve("https://example.com/a") == "https://example.com/a"
-    client.get.assert_not_called()
+def test_absolute_link_returned_as_is(browser):
+    tab = browser()
+    assert _resolve("https://example.com/a", resolve=True) == "https://example.com/a"
+    tab.assert_not_called()
 
 
-def test_goto_link_resolves_to_redirect_location(goto):
-    client = goto(location="https://www.youtube.com/@umar_kremlev")
-    assert _resolve("/goto?url=CAES123&gsessionid=x") == "https://www.youtube.com/@umar_kremlev"
-    assert client.get.call_args.args[0] == "https://www.google.com/goto?url=CAES123&gsessionid=x"
+def test_goto_link_returned_as_google_link_by_default(browser):
+    tab = browser()
+    assert _resolve("/goto?url=CAES123&gsessionid=x") == "https://www.google.com/goto?url=CAES123&gsessionid=x"
+    tab.assert_not_called()
 
 
-@pytest.mark.parametrize("location,error", [
-    ("/search?q=x", None),
-    ("https://www.google.com/sorry/index?continue=x", None),
-    (None, None),
-    (None, RuntimeError("timeout")),
-])
-def test_goto_link_without_external_location_is_dropped(goto, location, error):
-    goto(location=location, error=error)
-    assert _resolve("/goto?url=CAES") is None
+def test_goto_link_resolved_in_the_browser_on_request(browser):
+    tab = browser(target="https://www.youtube.com/@umar_kremlev")
+    page = MagicMock()
+    assert _resolve("/goto?url=CAES123", resolve=True, page=page) == "https://www.youtube.com/@umar_kremlev"
+    assert tab.call_args.args == (page, "/goto?url=CAES123")
 
 
-def test_url_redirect_unwrapped_from_query(goto):
-    client = goto()
-    assert _resolve("/url?q=https://example.com/x&sa=U") == "https://example.com/x"
-    client.get.assert_not_called()
+def test_unresolved_goto_link_kept_as_google_link(browser):
+    browser(target=None)
+    assert _resolve("/goto?url=CAES123", resolve=True) == "https://www.google.com/goto?url=CAES123"
 
 
-def test_internal_links_dropped(goto):
-    client = goto()
+def test_url_redirect_unwrapped_from_query(browser):
+    tab = browser()
+    assert _resolve("/url?q=https://example.com/x&sa=U", resolve=True) == "https://example.com/x"
+    tab.assert_not_called()
+
+
+def test_internal_links_dropped(browser):
+    tab = browser()
     for href in (None, "", "#", "/search?q=x", "/preferences"):
-        assert _resolve(href) is None
-    client.get.assert_not_called()
+        assert _resolve(href, resolve=True) is None
+    tab.assert_not_called()
+
+
+def test_links_not_resolved_unless_asked():
+    assert SearchRequest(query="x").resolve_links is False
+
+
+@pytest.mark.parametrize("url,google", [
+    ("https://www.google.com/sorry/index", True),
+    ("https://consent.google.cz/save", True),
+    ("https://google.com/", True),
+    ("https://www.sports.ru/", False),
+    ("https://notgoogle.com/", False),
+])
+def test_google_hosts(url, google):
+    assert S._is_google(url) is google
 
 
 def test_search_url_encodes_query_and_adds_options():

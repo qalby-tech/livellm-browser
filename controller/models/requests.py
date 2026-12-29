@@ -46,6 +46,7 @@ class SearchRequest(BaseModel):
     language: Optional[str] = Field(default=None, description="Interface language (Google hl), e.g. 'ru'; default: Google's choice for the browser's IP")
     country: Optional[str] = Field(default=None, description="Country of results (Google gl), e.g. 'ru'")
     period: Optional[Literal["hour", "day", "week", "month", "year"]] = Field(default=None, description="Only results from the last hour/day/week/month/year")
+    resolve_links: bool = Field(default=False, description="Open Google's /goto result links in the browser for the target URL (a few seconds per link); false returns them as Google links")
 
 
 class SearchHintsRequest(BaseModel):

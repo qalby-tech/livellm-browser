@@ -1,9 +1,9 @@
 import asyncio
 import logging
+import re
 from typing import List, Optional
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
-import httpx
 from fastapi import APIRouter, HTTPException
 from core.pw import Page, ElementHandle
 
@@ -39,17 +39,9 @@ def _is_valid_result_link(href: Optional[str]) -> bool:
 
 GOOGLE = "https://www.google.com"
 # Google's result anchors carry no target: /goto?url=<opaque token> (2026) or
-# /url?q=<target> (older markup). A /goto token answers 302 with the target in
-# Location, so one request without following the redirect gives the link.
-GOTO_TIMEOUT_S = 10.0
-_goto: Optional[httpx.AsyncClient] = None
-
-
-def _goto_client() -> httpx.AsyncClient:
-    global _goto
-    if _goto is None:
-        _goto = httpx.AsyncClient(follow_redirects=False, timeout=GOTO_TIMEOUT_S)
-    return _goto
+# /url?q=<target> (older markup). Only a browser that opens a /goto learns the
+# target: Google answers it with a 302 or with a JS check that navigates on.
+GOTO_BROWSER_TIMEOUT_MS = 10000
 
 
 # Google's cookie consent dialog ("Before you continue to Google") covers the
@@ -96,17 +88,69 @@ def _google_search_url(request: SearchRequest, **extra: str) -> str:
     return f"{GOOGLE}/search?{urlencode(params)}"
 
 
-async def _resolve_link(href: Optional[str]) -> Optional[str]:
-    """The external URL a result anchor points at, or None.
+def _is_google(url: str) -> bool:
+    host = urlparse(url).hostname or ""
+    return bool(re.search(r"(^|\.)google\.[a-z.]+$", host))
 
-    Absolute http(s) links are returned as they are. Google's own redirects are
-    unwrapped: /url?q= (or url=) from its query, /goto by reading the 302's
-    Location. Anything else (#, /search, other relative paths) is None, and so
-    is a /goto that leads back to Google (its /sorry page when rate-limited).
 
-    /goto is read with plain HTTP, not the page's own request context: the
-    token is not bound to the browser's cookies or IP, and a browser's
-    persistent context answered no Location for it.
+async def _goto_in_browser(page: Page, href: str) -> Optional[str]:
+    """A /goto's target, read in a new tab of ``page``'s browser; the results page stays where it is.
+
+    The tab's first navigation that leaves Google is the target. The tab is
+    closed as soon as that request is sent and a JS navigation is aborted, so
+    the target site is not loaded. None if Google does not let go within
+    GOTO_BROWSER_TIMEOUT_MS.
+    """
+    tab = await page.context.new_page()
+    found: asyncio.Future = asyncio.get_running_loop().create_future()
+
+    def leaves_google(request) -> bool:
+        try:
+            return request.is_navigation_request() and request.frame == tab.main_frame and not _is_google(request.url)
+        except Exception:
+            return False
+
+    def on_request(request):
+        if leaves_google(request) and not found.done():
+            found.set_result(request.url)
+
+    async def on_route(route):
+        if leaves_google(route.request):
+            on_request(route.request)
+            await route.abort()
+        else:
+            await route.continue_()
+
+    navigation = None
+    try:
+        tab.on("request", on_request)
+        await tab.route("**/*", on_route)
+        navigation = asyncio.ensure_future(
+            tab.goto(GOOGLE + href, wait_until="commit", timeout=GOTO_BROWSER_TIMEOUT_MS)
+        )
+        target = await asyncio.wait_for(asyncio.shield(found), GOTO_BROWSER_TIMEOUT_MS / 1000)
+        return target if _is_valid_result_link(target) else None
+    except Exception as e:
+        logger.warning(f"Could not resolve Google link {href[:80]} in the browser: {e!r}")
+        return None
+    finally:
+        try:
+            await tab.close()
+        except Exception:
+            pass
+        if navigation is not None:
+            navigation.cancel()
+            await asyncio.gather(navigation, return_exceptions=True)
+
+
+async def _resolve_link(href: Optional[str], page: Page, resolve: bool = False) -> Optional[str]:
+    """The URL a result anchor points at, or None.
+
+    Absolute http(s) links are returned as they are, /url?q= (or url=) is
+    unwrapped from its query. A /goto link is returned as Google's absolute
+    link unless ``resolve``: then the browser opens it for the target, and the
+    Google link stays if that fails. Anything else (#, /search, other relative
+    paths) is None.
     """
     if _is_valid_result_link(href):
         return href
@@ -122,18 +166,11 @@ async def _resolve_link(href: Optional[str]) -> Optional[str]:
         return None
     if parsed.path != "/goto":
         return None
-    try:
-        resp = await _goto_client().get(GOOGLE + href)
-    except Exception as e:
-        logger.warning(f"Could not resolve Google link {href[:80]}: {e}")
-        return None
-    location = resp.headers.get("location")
-    if not _is_valid_result_link(location):
-        return None
-    host = urlparse(location).hostname or ""
-    if host == "google.com" or host.endswith(".google.com"):
-        return None
-    return location
+    if resolve:
+        target = await _goto_in_browser(page, href)
+        if target:
+            return target
+    return GOOGLE + href
 
 
 # ==================== Search Helpers ====================
@@ -229,7 +266,7 @@ async def _extract_wiki(page: Page) -> Optional[WikiResult]:
         return None
 
 
-async def _extract_ai_review(page: Page) -> Optional[AiReview]:
+async def _extract_ai_review(page: Page, resolve: bool = False) -> Optional[AiReview]:
     """Extract AI review panel from the search page."""
     try:
         review_div = await page.query_selector('div[data-mcpr]')
@@ -244,7 +281,7 @@ async def _extract_ai_review(page: Page) -> Optional[AiReview]:
 
         raw_links = []
         for a in await review_div.query_selector_all('a'):
-            href = await _resolve_link(await a.get_attribute('href'))
+            href = await _resolve_link(await a.get_attribute('href'), page, resolve)
             if href:
                 raw_links.append(href)
 
@@ -262,7 +299,7 @@ async def _extract_ai_review(page: Page) -> Optional[AiReview]:
 
 
 async def _parse_search_results(
-    page: Page, results: List[SearchResult], seen_links: set, count: int,
+    page: Page, results: List[SearchResult], seen_links: set, count: int, resolve: bool = False,
 ) -> List[SearchResult]:
     """Parse search results from the current Google search page."""
     result_divs = await page.query_selector_all('div[data-rpos]')
@@ -283,7 +320,7 @@ async def _parse_search_results(
                 continue
 
             # None for #, /search and other non-result links
-            href = await _resolve_link(await link_element.get_attribute('href'))
+            href = await _resolve_link(await link_element.get_attribute('href'), page, resolve)
             if not href:
                 continue
 
@@ -336,7 +373,7 @@ async def _parse_search_results(
 
 
 async def _parse_news_results(
-    page: Page, results: List[NewsResult], seen_links: set, count: int,
+    page: Page, results: List[NewsResult], seen_links: set, count: int, resolve: bool = False,
 ) -> List[NewsResult]:
     """Parse news results from the current Google search page."""
     result_divs = await page.query_selector_all('div[data-news-doc-id]')
@@ -349,7 +386,7 @@ async def _parse_news_results(
             if not link_element:
                 continue
 
-            href = await _resolve_link(await link_element.get_attribute('href'))
+            href = await _resolve_link(await link_element.get_attribute('href'), page, resolve)
             if not href:
                 continue
 
@@ -436,7 +473,7 @@ async def _parse_image_results(
 
 
 async def _parse_video_results(
-    page: Page, results: List[MediaResult], seen_links: set, count: int,
+    page: Page, results: List[MediaResult], seen_links: set, count: int, resolve: bool = False,
 ) -> List[MediaResult]:
     """Parse video results from the current Google search page."""
     result_divs = await page.query_selector_all('div[data-vid]')
@@ -449,7 +486,7 @@ async def _parse_video_results(
             if not link_element:
                 continue
             
-            link = await _resolve_link(await link_element.get_attribute('href'))
+            link = await _resolve_link(await link_element.get_attribute('href'), page, resolve)
             if not link:
                 continue
 
@@ -511,9 +548,9 @@ async def search(request: SearchRequest, page: PageDep) -> SearchResponse:
         results: List[SearchResult] = []
         seen_links: set = set()
 
-        ai_review = await _extract_ai_review(page)
+        ai_review = await _extract_ai_review(page, request.resolve_links)
         wiki_result = await _extract_wiki(page)
-        results = await _parse_search_results(page, results, seen_links, request.count)
+        results = await _parse_search_results(page, results, seen_links, request.count, request.resolve_links)
 
         # Pagination
         current_page = 1
@@ -525,7 +562,7 @@ async def search(request: SearchRequest, page: PageDep) -> SearchResponse:
             await asyncio.sleep(1)
             current_page += 1
             previous_count = len(results)
-            results = await _parse_search_results(page, results, seen_links, request.count)
+            results = await _parse_search_results(page, results, seen_links, request.count, request.resolve_links)
 
             if len(results) == previous_count:
                 logger.info(f"No new results on page {current_page}. Stopping.")
@@ -553,7 +590,7 @@ async def search_news(request: SearchRequest, page: PageDep) -> NewsResponse:
         results: List[NewsResult] = []
         seen_links: set = set()
 
-        results = await _parse_news_results(page, results, seen_links, request.count)
+        results = await _parse_news_results(page, results, seen_links, request.count, request.resolve_links)
 
         # Pagination
         current_page = 1
@@ -565,7 +602,7 @@ async def search_news(request: SearchRequest, page: PageDep) -> NewsResponse:
             await asyncio.sleep(1)
             current_page += 1
             previous_count = len(results)
-            results = await _parse_news_results(page, results, seen_links, request.count)
+            results = await _parse_news_results(page, results, seen_links, request.count, request.resolve_links)
 
             if len(results) == previous_count:
                 logger.info(f"No new results on page {current_page}. Stopping.")
@@ -692,7 +729,7 @@ async def search_videos(request: SearchRequest, page: PageDep) -> VideosResponse
         results: List[MediaResult] = []
         seen_links: set = set()
 
-        results = await _parse_video_results(page, results, seen_links, request.count)
+        results = await _parse_video_results(page, results, seen_links, request.count, request.resolve_links)
 
         # Pagination (Google Videos usually has infinite scroll)
         current_scroll = 0
@@ -702,7 +739,7 @@ async def search_videos(request: SearchRequest, page: PageDep) -> VideosResponse
             current_scroll += 1
             
             previous_count = len(results)
-            results = await _parse_video_results(page, results, seen_links, request.count)
+            results = await _parse_video_results(page, results, seen_links, request.count, request.resolve_links)
             
             if len(results) == previous_count:
                 break

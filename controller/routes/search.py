@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from typing import List, Optional
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
 import httpx
 from fastapi import APIRouter, HTTPException
@@ -50,6 +50,34 @@ def _goto_client() -> httpx.AsyncClient:
     if _goto is None:
         _goto = httpx.AsyncClient(follow_redirects=False, timeout=GOTO_TIMEOUT_S)
     return _goto
+
+
+# Google's cookie consent dialog ("Before you continue to Google") covers the
+# results page for a fresh profile or a new locale; clicks under it time out.
+# "Reject all" closes it and the profile keeps the answer.
+CONSENT_REJECT = "button#W0wltc"
+CONSENT_TIMEOUT_MS = 5000
+
+
+async def _dismiss_consent(page: Page) -> None:
+    """Closes the consent dialog if it is shown; any failure leaves the page as is."""
+    try:
+        button = await page.query_selector(CONSENT_REJECT)
+        if button and await button.is_visible():
+            await button.click(timeout=CONSENT_TIMEOUT_MS)
+            await page.wait_for_selector(CONSENT_REJECT, state="hidden", timeout=CONSENT_TIMEOUT_MS)
+    except Exception as e:
+        logger.warning(f"Google consent dialog not dismissed: {e}")
+
+
+async def _goto_next_page(page: Page) -> bool:
+    """Opens the next results page by its link, so no overlay can block it; False on the last page."""
+    next_link = await page.query_selector('a#pnnext')
+    href = await next_link.get_attribute('href') if next_link else None
+    if not href:
+        return False
+    await page.goto(urljoin(GOOGLE, href), wait_until="domcontentloaded")
+    return True
 
 
 # tbs=qdr:<unit>: results Google indexed within the last hour/day/week/month/year.
@@ -478,6 +506,7 @@ async def search(request: SearchRequest, page: PageDep) -> SearchResponse:
             wait_until="commit",
         )
         await asyncio.sleep(request.idle)
+        await _dismiss_consent(page)
 
         results: List[SearchResult] = []
         seen_links: set = set()
@@ -489,12 +518,10 @@ async def search(request: SearchRequest, page: PageDep) -> SearchResponse:
         # Pagination
         current_page = 1
         while len(results) < request.count and current_page < request.max_pages:
-            next_button = await page.query_selector('a#pnnext')
-            if not next_button:
+            if not await _goto_next_page(page):
                 logger.info(f"No next page after page {current_page}. Got {len(results)} results.")
                 break
 
-            await next_button.click()
             await asyncio.sleep(1)
             current_page += 1
             previous_count = len(results)
@@ -521,6 +548,7 @@ async def search_news(request: SearchRequest, page: PageDep) -> NewsResponse:
             wait_until="commit",
         )
         await asyncio.sleep(request.idle)
+        await _dismiss_consent(page)
 
         results: List[NewsResult] = []
         seen_links: set = set()
@@ -530,12 +558,10 @@ async def search_news(request: SearchRequest, page: PageDep) -> NewsResponse:
         # Pagination
         current_page = 1
         while len(results) < request.count and current_page < request.max_pages:
-            next_button = await page.query_selector('a#pnnext')
-            if not next_button:
+            if not await _goto_next_page(page):
                 logger.info(f"No next page after page {current_page}. Got {len(results)} results.")
                 break
 
-            await next_button.click()
             await asyncio.sleep(1)
             current_page += 1
             previous_count = len(results)
@@ -563,6 +589,7 @@ async def search_images(request: SearchRequest, page: PageDep) -> ImagesResponse
             wait_until="commit",
         )
         await asyncio.sleep(request.idle)
+        await _dismiss_consent(page)
 
         results: List[MediaResult] = []
         seen_links: set = set()
@@ -598,6 +625,7 @@ async def search_hints(request: SearchHintsRequest, page: PageDep) -> SearchHint
     try:
         await page.goto("https://www.google.com", wait_until="commit")
         await asyncio.sleep(request.idle)
+        await _dismiss_consent(page)
 
         search_input = page.locator('textarea[name="q"], input[name="q"]').first
         await search_input.click()
@@ -659,6 +687,7 @@ async def search_videos(request: SearchRequest, page: PageDep) -> VideosResponse
             wait_until="commit",
         )
         await asyncio.sleep(request.idle)
+        await _dismiss_consent(page)
 
         results: List[MediaResult] = []
         seen_links: set = set()

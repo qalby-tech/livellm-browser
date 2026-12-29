@@ -472,17 +472,35 @@ async def _parse_image_results(
     return results
 
 
+# A video result: div[data-vid] in the older markup; in the 2026 markup a
+# plain result block (jsname="pKB8Bc"), whose "YouTube · channel · date" line
+# is a div of spans split by " · ".
+VIDEO_RESULTS = 'div[data-vid], div[jsname="pKB8Bc"]'
+VIDEO_TAGS_JS = """(el) => {
+  const line = [...el.querySelectorAll("div")].reverse().find(
+    d => d.children.length >= 3 && [...d.children].every(c => c.tagName === "SPAN") && d.innerText.includes("·"));
+  const cite = el.matches("[data-vid]") ? el.querySelector("cite") : null;
+  const text = line ? line.innerText : (cite ? (cite.closest("span")?.parentElement?.innerText || cite.innerText) : null);
+  if (!text) return null;
+  const clean = text.split("·").map(t => t.trim()).filter(t => t);
+  if (clean.length === 0) return null;
+  if (clean.length === 1) return { source: clean[0], author: null, date: null };
+  if (clean.length === 2) return { source: clean[0], author: null, date: clean[1] };
+  return { source: clean[0], author: clean[1], date: clean[2] };
+}"""
+
+
 async def _parse_video_results(
     page: Page, results: List[MediaResult], seen_links: set, count: int, resolve: bool = False,
 ) -> List[MediaResult]:
     """Parse video results from the current Google search page."""
-    result_divs = await page.query_selector_all('div[data-vid]')
+    result_divs = await page.query_selector_all(VIDEO_RESULTS)
 
     for result_div in result_divs:
         if len(results) >= count:
             break
         try:
-            link_element = await result_div.query_selector('a[href]')
+            link_element = await result_div.query_selector('a[href]:has(h3)') or await result_div.query_selector('a[href]')
             if not link_element:
                 continue
             
@@ -500,19 +518,7 @@ async def _parse_video_results(
             icon_element = await result_div.query_selector('img[src]')
             icon = await icon_element.get_attribute('src') if icon_element else None
 
-            tags_data = await result_div.evaluate(
-                '(el) => {'
-                '  const cite = el.querySelector("cite");'
-                '  if (!cite) return null;'
-                '  const text = cite.closest("span")?.parentElement?.innerText || cite.innerText;'
-                '  if (!text) return null;'
-                '  const clean = text.split("·").map(t => t.trim()).filter(t => t);'
-                '  if (clean.length === 0) return null;'
-                '  if (clean.length === 1) return { source: clean[0], author: null, date: null };'
-                '  if (clean.length === 2) return { source: clean[0], author: null, date: clean[1] };'
-                '  return { source: clean[0], author: clean[1], date: clean[2] };'
-                '}'
-            )
+            tags_data = await result_div.evaluate(VIDEO_TAGS_JS)
             tags = MediaTags(**tags_data) if tags_data else None
 
             results.append(MediaResult(
